@@ -1,4 +1,4 @@
-# This contains the data structure of ANPP Packet 24. The Position Standard Deviation Packet.
+# This contains the data structure of ANPP Packet 27. The Quaternion Orientation Standard Deviation Packet.
 #
 # Specified using the Advanced Navigation Packet Protocol
 #
@@ -16,5 +16,5 @@ std_msgs/Header header
 # ANPP Header
 adnav_interfaces/ANPPHeader anpp_header
 
-# Quaternion standard deviation (m)
+# Quaternion component standard deviations (unitless)
 geometry_msgs/Quaternion standard_deviation

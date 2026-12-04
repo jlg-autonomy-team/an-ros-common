@@ -81,6 +81,7 @@ namespace adnav::ntrip {
 
         int ret = -1;
         std::unique_ptr<char[]> buffer = std::make_unique<char[]>(NTRIP_BUFFER_SIZE);
+        std::string response;
 
         int timeout = NTRIP_TIMEOUT_PERIOD * 10;
         while(timeout--) {
@@ -92,39 +93,65 @@ namespace adnav::ntrip {
                 // Reset the timeout.
                 timeout = NTRIP_TIMEOUT_PERIOD * 10;
 
-                // Store the buffered data into a string
-                std::string result(buffer.get(), ret);
+                response.append(buffer.get(), ret);
+                const std::size_t status_line_end = response.find("\r\n");
+                if (status_line_end == std::string::npos) {
+                    if (response.size() > NTRIP_BUFFER_SIZE) {
+                        log_err_fn_("Unrecognized Return Header\r\n" + response + "\r\n");
+                        service_failure_.store(NTRIP_UNRECOGNIZED_RETURN);
+                        stop();
+                        return false;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    continue;
+                }
 
                 // Check to see if there is a recognized header.  Match status
                 // codes independently of HTTP minor version so v1 error
                 // responses are not reported as an opaque "unknown" error.
-                if (response_has_status(result, 200)) {
+                if (response_has_status(response, 200)) {
+                    const bool http_response = response.compare(0, 5, "HTTP/") == 0;
+                    const std::size_t header_end = http_response ?
+                        response.find("\r\n\r\n") : status_line_end;
+                    if (header_end == std::string::npos) {
+                        if (response.size() > NTRIP_BUFFER_SIZE) {
+                            log_err_fn_("Unrecognized Return Header\r\n" + response + "\r\n");
+                            service_failure_.store(NTRIP_UNRECOGNIZED_RETURN);
+                            stop();
+                            return false;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        continue;
+                    }
+
+                    const std::size_t body_start = header_end + (http_response ? 4 : 2);
+                    pending_data_.assign(response, body_start, std::string::npos);
 
                     // Break the waiting loop.
                     break;
 
-                } else if(response_has_status(result, 401))
+                } else if(response_has_status(response, 401))
                 {
-                    log_err_fn_("NTRIP Server Access Unauthorized.\r\n" + result + "\r\n");
+                    log_err_fn_("NTRIP Server Access Unauthorized.\r\n" + response + "\r\n");
                     service_failure_.store(NTRIP_UNAUTHORIZED);
                     stop();
                     return false;
-                } else if(response_has_status(result, 403))
+                } else if(response_has_status(response, 403))
                 {
-                    log_err_fn_("NTRIP Server Access Forbidden.\r\n" + result + "\r\n");
+                    log_err_fn_("NTRIP Server Access Forbidden.\r\n" + response + "\r\n");
                     service_failure_.store(NTRIP_FORBIDDEN);
                     stop();
                     return false;
-                } else if(response_has_status(result, 404))
+                } else if(response_has_status(response, 404))
                 {
-                    log_err_fn_("NTRIP Server Resource Not Found.\r\n" + result + "\r\n");
+                    log_err_fn_("NTRIP Server Resource Not Found.\r\n" + response + "\r\n");
                     service_failure_.store(NTRIP_NOT_FOUND);
                     stop();
                     return false;
                 }
                 else
                 {
-                    log_err_fn_("Unrecognized Return Header\r\n" + result + "\r\n");
+                    log_err_fn_("Unrecognized Return Header\r\n" + response + "\r\n");
                     service_failure_.store(NTRIP_UNRECOGNIZED_RETURN);
                     stop();
                     return false;
@@ -150,6 +177,14 @@ namespace adnav::ntrip {
         }
 
         protocol_ = protocol;
+
+        if (protocol == NTRIP_PROTOCOL_V1 &&
+            send(socket_fd_, gga_string_.c_str(), gga_string_.size(), 0) < 0) {
+            log_err_fn_("Sending GGA sentence failed!\r\n");
+            service_failure_.store(NTRIP_SEND_GPGGA_FAILURE);
+            stop();
+            return false;
+        }
 
         // Start the thread. join it if it is currently running.
         if (thread_.joinable()) thread_.join();
@@ -197,6 +232,7 @@ namespace adnav::ntrip {
         // Loop for NTRIP_TIMEOUT_PERIOD in seconds.
         int timeout = NTRIP_TIMEOUT_PERIOD * 10; // converts s to ms intervals
         bool header = false;
+        std::string response;
         while(timeout--) {
             // Check the socket for data
             ret = recv(socket_fd_, buffer.get(), NTRIP_BUFFER_SIZE, 0);
@@ -206,8 +242,21 @@ namespace adnav::ntrip {
                 // reset the timeout.
                 timeout = NTRIP_TIMEOUT_PERIOD * 10;
 
-                // store the buffered data into a string
                 std::string result(buffer.get(), ret);
+                if (!header) {
+                    response.append(result);
+                    if (response.find("\r\n") == std::string::npos) {
+                        if (response.size() > NTRIP_BUFFER_SIZE) {
+                            log_err_fn_("Unrecognized Sourcetable Header\r\n" + response + "\r\n");
+                            service_failure_.store(NTRIP_UNRECOGNIZED_RETURN);
+                            stop();
+                            return false;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        continue;
+                    }
+                    result = response;
+                }
 
                 // Check to see if there is a recognized header or seen a recognized header previously.
                 if (response_has_status(result, 200)) {
@@ -216,6 +265,7 @@ namespace adnav::ntrip {
                     log_fn_("Sourcetable response from " + server_ip_ + ":" +
                         std::to_string(server_port_) + "\r\n" + result);
                     header = true;
+                    response.clear();
 
                 }
                 else if (header)
@@ -335,6 +385,12 @@ namespace adnav::ntrip {
         const int sock_timeout_ms = NTRIP_TIMEOUT_PERIOD * 1000;
 
         log_fn_("NtripClient service running...\r\n");
+
+        if (!pending_data_.empty()) {
+            callback_(pending_data_.data(), static_cast<int>(pending_data_.size()));
+            pending_data_.clear();
+            to_beg = std::chrono::steady_clock::now();
+        }
 
         // Loop continuously until told otherwise or an error occurs.
         while (service_is_running_.load()) {

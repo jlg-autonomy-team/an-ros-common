@@ -254,6 +254,7 @@ namespace ntrip {
         int sats_ = 10;
         float hdop_ = 2.0;
         std::string gga_string_;
+        std::string pending_data_;
         std::string user_agent_ = "NTRIP Adnav/2.0";
 
         // Server Details
